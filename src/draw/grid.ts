@@ -44,6 +44,8 @@ export interface GridState {
 
 const FADE_IN = 0.18
 const FADE_OUT = 0.12
+// A label whose alpha moved by less than this (about one 8-bit level) is not worth a redraw
+const ALPHA_EPS = 0.004
 
 export function drawGrid(
   ctx: CanvasRenderingContext2D,
@@ -52,10 +54,10 @@ export function drawGrid(
   formatValue: (v: number) => string,
   state: GridState,
   dt: number,
-) {
+): boolean {
   const { w, h, pad, valRange, minVal, maxVal, toY } = layout
   const chartH = h - pad.top - pad.bottom
-  if (chartH <= 0 || valRange <= 0) return
+  if (chartH <= 0 || valRange <= 0) return false
   const pxPerUnit = chartH / valRange
 
   // Coarse interval: always-visible anchor labels
@@ -91,11 +93,15 @@ export function drawGrid(
   }
 
   // --- Phase 2: update all tracked label alphas ---
+  // `animating` reports whether any label is still fading, so the caller can
+  // tell when the next frame would repeat this one.
+  let animating = false
   for (const [key, alpha] of state.labels) {
     const target = targets.get(key) ?? 0
     const speed = target >= alpha ? FADE_IN : FADE_OUT
     let next = lerp(alpha, target, speed, dt)
     if (Math.abs(next - target) < 0.02) next = target
+    if (Math.abs(next - alpha) > ALPHA_EPS) animating = true
     if (next < 0.01 && target === 0) {
       state.labels.delete(key)
     } else {
@@ -107,6 +113,7 @@ export function drawGrid(
   for (const [key, target] of targets) {
     if (!state.labels.has(key)) {
       state.labels.set(key, target * FADE_IN)
+      if (target > 0) animating = true
     }
   }
 
@@ -114,8 +121,7 @@ export function drawGrid(
   const baseAlpha = ctx.globalAlpha
   ctx.setLineDash([1, 3])
   ctx.lineWidth = 1
-  ctx.font = palette.labelFont
-  ctx.textAlign = 'left'
+  let textReady = false
 
   for (const [key, alpha] of state.labels) {
     if (alpha < 0.02) continue
@@ -123,6 +129,13 @@ export function drawGrid(
     const val = key / 1000
     const y = toY(val)
     if (y < pad.top - 10 || y > h - pad.bottom + 10) continue
+
+    // Font and alignment are only set once there is a label to draw
+    if (!textReady) {
+      ctx.font = palette.labelFont
+      ctx.textAlign = 'left'
+      textReady = true
+    }
 
     ctx.save()
     ctx.globalAlpha = baseAlpha * alpha
@@ -140,4 +153,5 @@ export function drawGrid(
   }
 
   ctx.setLineDash([])
+  return animating
 }
