@@ -5,10 +5,13 @@ import { computeRange } from './math/range'
 import { detectMomentum } from './math/momentum'
 import { interpolateAtTime } from './math/interpolate'
 import { getDpr, applyDpr } from './canvas/dpr'
+import { textWidth } from './canvas/text'
 import { drawFrame, drawCandleFrame, drawMultiFrame, FADE_EDGE_WIDTH } from './draw'
 import type { MultiSeriesEntry } from './draw'
 import { drawLoading } from './draw/loading'
 import { drawEmpty } from './draw/empty'
+import { PULSE_INTERVAL, PULSE_DURATION } from './draw/dot'
+import { frameChanged, REDRAW_EPS_PX, type FrameStamp } from './frameGate'
 import { createOrderbookState } from './draw/orderbook'
 import { createParticleState } from './draw/particles'
 import { createShakeState } from './draw'
@@ -73,12 +76,17 @@ interface BadgeEls {
   text: HTMLSpanElement
   displayW: number   // current lerped text width
   targetW: number    // target text width
+  // Last values written to the DOM. Rewriting the same text or attribute still
+  // invalidates style/paint, so writes are skipped when nothing changed.
+  last: { text: string; w: string; h: string; viewBox: string; d: string; fill: string }
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 // --- Constants ---
 const MAX_DELTA_MS = 50
+const MAX_SLEEP_MS = 100  // longest idle wait while the chart is only sliding
+const MIN_SLEEP_MS = 24   // shorter waits are not worth a timer
 const SCRUB_LERP_SPEED = 0.12
 const BADGE_WIDTH_LERP = 0.15
 const BADGE_Y_LERP = 0.35
@@ -335,16 +343,18 @@ function updateBadgeDOM(
   const { w, h, pad } = layout
 
   const text = cfg.formatValue(smoothValue)
-  badge.text.textContent = text
+  if (badge.last.text !== text) {
+    badge.text.textContent = text
+    badge.last.text = text
+  }
   badge.text.style.font = cfg.palette.labelFont
   badge.text.style.lineHeight = `${BADGE_LINE_H}px`
   const tailLen = cfg.badgeTail ? BADGE_TAIL_LEN : 0
   badge.text.style.padding = `${BADGE_PAD_Y}px ${BADGE_PAD_X}px ${BADGE_PAD_Y}px ${tailLen + BADGE_PAD_X}px`
 
   // Measure target text width using canvas (template with widest digits)
-  ctx.font = cfg.palette.labelFont
   const template = text.replace(/[0-9]/g, '8')
-  const targetTextW = ctx.measureText(template).width
+  const targetTextW = textWidth(ctx, cfg.palette.labelFont, template)
 
   // Smooth-lerp the badge width
   badge.targetW = targetTextW
@@ -357,12 +367,17 @@ function updateBadgeDOM(
   const pillH = BADGE_LINE_H + BADGE_PAD_Y * 2
 
   const totalW = tailLen + pillW
-  badge.svg.setAttribute('width', String(Math.ceil(totalW)))
-  badge.svg.setAttribute('height', String(pillH))
-  badge.svg.setAttribute('viewBox', `0 0 ${totalW} ${pillH}`)
-  badge.path.setAttribute('d', cfg.badgeTail
+  const last = badge.last
+  const svgW = String(Math.ceil(totalW))
+  if (last.w !== svgW) { badge.svg.setAttribute('width', svgW); last.w = svgW }
+  const svgH = String(pillH)
+  if (last.h !== svgH) { badge.svg.setAttribute('height', svgH); last.h = svgH }
+  const viewBox = `0 0 ${totalW} ${pillH}`
+  if (last.viewBox !== viewBox) { badge.svg.setAttribute('viewBox', viewBox); last.viewBox = viewBox }
+  const pathD = cfg.badgeTail
     ? badgeSvgPath(pillW, pillH, BADGE_TAIL_LEN, BADGE_TAIL_SPREAD)
-    : badgePillOnly(pillW, pillH))
+    : badgePillOnly(pillW, pillH)
+  if (last.d !== pathD) { badge.path.setAttribute('d', pathD); last.d = pathD }
 
   // Badge Y lerp — decoupled from range/value math, morphed during reveal
   const centerY = pad.top + layout.chartH / 2
@@ -383,7 +398,7 @@ function updateBadgeDOM(
 
   // Badge styling
   if (cfg.badgeVariant === 'minimal') {
-    badge.path.setAttribute('fill', cfg.palette.badgeOuterBg)
+    if (last.fill !== cfg.palette.badgeOuterBg) { badge.path.setAttribute('fill', cfg.palette.badgeOuterBg); last.fill = cfg.palette.badgeOuterBg }
     badge.text.style.color = cfg.palette.tooltipText
     badge.container.style.filter = `drop-shadow(0 1px 4px ${cfg.palette.badgeOuterShadow})`
   } else {
@@ -404,7 +419,7 @@ function updateBadgeDOM(
       const bb = Math.round(MOMENTUM_RED[2] + (MOMENTUM_GREEN[2] - MOMENTUM_RED[2]) * g)
       fillColor = `rgb(${rr},${gg},${bb})`
     }
-    badge.path.setAttribute('fill', fillColor)
+    if (last.fill !== fillColor) { badge.path.setAttribute('fill', fillColor); last.fill = fillColor }
   }
 
   return badgeY
@@ -592,7 +607,15 @@ export function useLivelineEngine(
   const sizeRef = useRef({ w: 0, h: 0 })
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null)
   const rafRef = useRef(0)
+  const timerRef = useRef(0)             // pending idle wait, if any
+  const drawRef = useRef<() => void>(() => {})
   const lastFrameRef = useRef(0)
+  const inViewRef = useRef(true)
+  const sleepStartRef = useRef(0)       // when the loop last went idle (0 = running)
+  const stampRef = useRef<FrameStamp | null>(null) // inputs of the frame currently on the canvas
+  const labelsFadingRef = useRef(false)
+  const pendingDtRef = useRef(0)         // time since the canvas was last drawn, beyond the current frame's dt
+  const settledVecRef = useRef<number[] | null>(null)
 
   // Badge DOM element refs
   const badgeRef = useRef<BadgeEls | null>(null)
@@ -656,6 +679,27 @@ export function useLivelineEngine(
   const lastLineDataStashRef = useRef<LivelinePoint[]>([])
   const lastLineValueStashRef = useRef<number | undefined>(undefined)
 
+  // Frame scheduling. The loop normally runs on requestAnimationFrame; when a
+  // frame has nothing to do it waits on a timer instead (or stops outright),
+  // and wake() starts it again.
+  const schedule = useCallback((delayMs = 0) => {
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = 0 }
+    if (delayMs > 8) {
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = 0
+        rafRef.current = requestAnimationFrame(drawRef.current)
+      }, delayMs - 4)
+    } else {
+      rafRef.current = requestAnimationFrame(drawRef.current)
+    }
+  }, [])
+
+  const wake = useCallback(() => {
+    if (rafRef.current) return
+    if (document.hidden || !inViewRef.current) return
+    schedule()
+  }, [schedule])
+
   // Create badge DOM elements (once, appended to container)
   useEffect(() => {
     const container = containerRef.current
@@ -677,7 +721,7 @@ export function useLivelineEngine(
     el.appendChild(text)
     container.appendChild(el)
 
-    badgeRef.current = { container: el, svg, path, text, displayW: 0, targetW: 0 }
+    badgeRef.current = { container: el, svg, path, text, displayW: 0, targetW: 0, last: { text: '', w: '', h: '', viewBox: '', d: '', fill: '' } }
 
     return () => {
       container.removeChild(el)
@@ -695,6 +739,7 @@ export function useLivelineEngine(
       if (!entry) return
       const { width, height } = entry.contentRect
       sizeRef.current = { w: width, h: height }
+      wake()
     })
 
     ro.observe(container)
@@ -703,7 +748,21 @@ export function useLivelineEngine(
     sizeRef.current = { w: rect.width, h: rect.height }
 
     return () => ro.disconnect()
-  }, [containerRef])
+  }, [containerRef, wake])
+
+  // Pause the loop while the chart is scrolled out of view
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container || typeof IntersectionObserver === 'undefined') return
+    const io = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1]
+      if (!entry) return
+      inViewRef.current = entry.isIntersecting
+      if (entry.isIntersecting) wake()
+    }, { rootMargin: '64px' })
+    io.observe(container)
+    return () => io.disconnect()
+  }, [containerRef, wake])
 
   // Mouse + touch events for hover/scrub
   useEffect(() => {
@@ -714,10 +773,12 @@ export function useLivelineEngine(
       if (!configRef.current.scrub) return
       const rect = container.getBoundingClientRect()
       hoverXRef.current = e.clientX - rect.left
+      wake()
     }
     const onLeave = () => {
       hoverXRef.current = null
       configRef.current.onHover?.(null)
+      wake()
     }
 
     const onTouchStart = (e: TouchEvent) => {
@@ -725,6 +786,7 @@ export function useLivelineEngine(
       if (e.touches.length !== 1) return
       const rect = container.getBoundingClientRect()
       hoverXRef.current = e.touches[0].clientX - rect.left
+      wake()
     }
     const onTouchMove = (e: TouchEvent) => {
       if (!configRef.current.scrub) return
@@ -732,10 +794,12 @@ export function useLivelineEngine(
       e.preventDefault() // prevent scroll while scrubbing
       const rect = container.getBoundingClientRect()
       hoverXRef.current = e.touches[0].clientX - rect.left
+      wake()
     }
     const onTouchEnd = () => {
       hoverXRef.current = null
       configRef.current.onHover?.(null)
+      wake()
     }
 
     container.addEventListener('mousemove', onMove)
@@ -752,40 +816,41 @@ export function useLivelineEngine(
       container.removeEventListener('touchend', onTouchEnd)
       container.removeEventListener('touchcancel', onTouchEnd)
     }
-  }, [containerRef])
+  }, [containerRef, wake])
 
   // Reduced motion detection
   useEffect(() => {
     const mql = window.matchMedia('(prefers-reduced-motion: reduce)')
     reducedMotionRef.current = mql.matches
-    const onChange = (e: MediaQueryListEvent) => { reducedMotionRef.current = e.matches }
+    const onChange = (e: MediaQueryListEvent) => { reducedMotionRef.current = e.matches; wake() }
     mql.addEventListener('change', onChange)
     return () => mql.removeEventListener('change', onChange)
-  }, [])
+  }, [wake])
 
   // Pause/resume on visibility change (don't spin rAF when tab is hidden)
   useEffect(() => {
     const onVisibility = () => {
-      if (!document.hidden && !rafRef.current) {
-        rafRef.current = requestAnimationFrame(draw)
-      }
+      if (!document.hidden) wake()
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => document.removeEventListener('visibilitychange', onVisibility)
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- draw is identity-stable (useCallback dep is a ref)
-  }, [])
+  }, [wake])
 
   // rAF draw loop
   const draw = useCallback(() => {
-    if (document.hidden) {
-      rafRef.current = 0
-      return  // stop the loop; visibilitychange listener will restart it
+    rafRef.current = 0
+    if (document.hidden || !inViewRef.current) {
+      // Stop the loop; the visibilitychange / IntersectionObserver handlers restart it.
+      // Restarting counts as a fresh first frame (dt below), with the gap credited to time debt.
+      if (!sleepStartRef.current) sleepStartRef.current = performance.now()
+      lastFrameRef.current = 0
+      return
     }
 
     const canvas = canvasRef.current
     const { w, h } = sizeRef.current
     if (!canvas || w === 0 || h === 0) {
-      rafRef.current = requestAnimationFrame(draw)
+      schedule()
       return
     }
 
@@ -794,13 +859,17 @@ export function useLivelineEngine(
 
     // Delta time for frame-rate-independent lerps
     const now_ms = performance.now()
+    const gapMs = sleepStartRef.current ? now_ms - sleepStartRef.current : 0
+    sleepStartRef.current = 0
     const dt = lastFrameRef.current ? Math.min(now_ms - lastFrameRef.current, MAX_DELTA_MS) : 16.67
     lastFrameRef.current = now_ms
 
     // Resize canvas if needed
     const targetW = Math.round(w * dpr)
     const targetH = Math.round(h * dpr)
+    let forceDraw = false
     if (canvas.width !== targetW || canvas.height !== targetH) {
+      forceDraw = true // resizing clears the canvas
       canvas.width = targetW
       canvas.height = targetH
       canvas.style.width = `${w}px`
@@ -813,11 +882,22 @@ export function useLivelineEngine(
       ctxRef.current = ctx
     }
     if (!ctx) {
-      rafRef.current = requestAnimationFrame(draw)
+      schedule()
       return
     }
 
-    applyDpr(ctx, dpr, w, h)
+    // The canvas is cleared only when something is about to be drawn, so a frame
+    // that has nothing new to show leaves the previous one in place.
+    let cleared = false
+    const prepare = () => {
+      if (cleared) return
+      cleared = true
+      stampRef.current = null
+      applyDpr(ctx, dpr, w, h)
+    }
+    // Set by the line pipeline when a frame had nothing to draw and the loop can wait
+    let idleMs = 0
+    let stopLoop = false
 
     // Reduced motion: use speed=1 to skip all lerps (instant snap)
     const noMotion = reducedMotionRef.current
@@ -866,6 +946,14 @@ export function useLivelineEngine(
     const chartH = h - pad.top - pad.bottom
 
     // --- Pause time management ---
+    // After an idle spell (hidden, off screen, or a wait with nothing to draw) the
+    // elapsed time counts toward time debt the same as running frames would have.
+    if (gapMs > 0) {
+      // This frame's own dt is already counted below, and it is part of the gap
+      timeDebtRef.current += (Math.max(0, gapMs - dt) / 1000) * pauseProgressRef.current
+      // A short wait is time the labels did not get to ease through; a long stop is not (nothing was moving)
+      if (gapMs <= MAX_SLEEP_MS * 2) pendingDtRef.current += gapMs
+    }
     const pauseTarget = cfg.paused ? 1 : 0
     pauseProgressRef.current = noMotion
       ? pauseTarget
@@ -964,6 +1052,7 @@ export function useLivelineEngine(
       const loadingColor = (isCandle || cfg.isMultiSeries || lastMultiSeriesRef.current.length > 0)
         ? cfg.palette.gridLabel
         : undefined
+      prepare()
       if (loadingAlpha > 0.01) {
         drawLoading(ctx, w, h, pad, cfg.palette, now_ms, loadingAlpha, loadingColor)
       }
@@ -981,7 +1070,7 @@ export function useLivelineEngine(
       ctx.restore()
 
       if (badgeRef.current) badgeRef.current.container.style.display = 'none'
-      rafRef.current = requestAnimationFrame(draw)
+      schedule()
       return
     }
 
@@ -1375,6 +1464,7 @@ export function useLivelineEngine(
       }
 
       // --- Draw ---
+      prepare()
       drawCandleFrame(ctx, layout, cfg.palette, {
         candles: drawCandles,
         displayCandleWidth,
@@ -1455,11 +1545,11 @@ export function useLivelineEngine(
     // Scale with chartReveal so layout doesn't shift during loading collapse.
     let labelReserve = 0
     if (effectiveMultiSeries.some(s => s.label)) {
-      ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'
+      const labelFont = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'
       let maxLabelW = 0
       for (const s of effectiveMultiSeries) {
         if (s.label) {
-          const lw = ctx.measureText(s.label).width
+          const lw = textWidth(ctx, labelFont, s.label)
           if (lw > maxLabelW) maxLabelW = lw
         }
       }
@@ -1584,6 +1674,7 @@ export function useLivelineEngine(
     if (seriesEntries.length === 0) {
       // No visible data — draw loading/empty fallback (matching single-series behavior)
       // Grey loading line for multi-series (no single accent color to use)
+      prepare()
       if (loadingAlpha > 0.01) {
         drawLoading(ctx, w, h, pad, cfg.palette, now_ms, loadingAlpha, cfg.palette.gridLabel)
       }
@@ -1599,7 +1690,7 @@ export function useLivelineEngine(
       ctx.fillRect(0, 0, pad.left + FADE_EDGE_WIDTH, h)
       ctx.restore()
       if (badgeRef.current) badgeRef.current.container.style.display = 'none'
-      rafRef.current = requestAnimationFrame(draw)
+      schedule()
       return
     }
 
@@ -1675,6 +1766,7 @@ export function useLivelineEngine(
     }
 
     // Draw multi-series frame
+    prepare()
     drawMultiFrame(ctx, layout, {
       series: seriesEntries,
       now,
@@ -1777,8 +1869,9 @@ export function useLivelineEngine(
     }
 
     if (visible.length < 2) {
+      prepare()
       if (badgeRef.current) badgeRef.current.container.style.display = 'none'
-      rafRef.current = requestAnimationFrame(draw)
+      schedule()
       return
     }
 
@@ -1828,51 +1921,81 @@ export function useLivelineEngine(
       : 0
     const swingMagnitude = valRange > 0 ? Math.min(recentDelta / valRange, 1) : 0
 
-    // Draw canvas content (everything except badge)
-    drawFrame(ctx, layout, cfg.palette, {
-      visible,
-      smoothValue,
-      now,
-      momentum,
-      arrowState: arrowStateRef.current,
-      showGrid: cfg.showGrid,
-      showMomentum: cfg.showMomentum,
-      showPulse: cfg.showPulse,
-      showFill: cfg.showFill,
-      referenceLine: cfg.referenceLine,
-      hoverX: drawHoverX,
-      hoverValue: drawHoverValue,
-      hoverTime: drawHoverTime,
-      scrubAmount: scrubAmountRef.current,
-      windowSecs,
-      formatValue: cfg.formatValue,
-      formatTime: cfg.formatTime,
-      gridState: gridStateRef.current,
-      timeAxisState: timeAxisStateRef.current,
-      dt,
-      targetWindowSecs: cfg.windowSecs,
-      tooltipY: cfg.tooltipY,
-      tooltipOutline: cfg.tooltipOutline,
-      orderbookData: cfg.orderbookData,
-      orderbookState: cfg.orderbookData ? orderbookStateRef.current : undefined,
-      particleState: cfg.degenOptions ? particleStateRef.current : undefined,
-      particleOptions: cfg.degenOptions,
-      swingMagnitude,
-      shakeState: cfg.degenOptions ? shakeStateRef.current : undefined,
-      chartReveal,
-      pauseProgress,
-      now_ms,
-    })
+    // Skip the canvas work when this frame would look like the last one drawn.
+    // State above has already advanced, so easing is unaffected.
+    const arrows = arrowStateRef.current
+    const pulseCapable = cfg.showPulse && chartReveal > 0.6 && pauseProgress < 0.5
+    const pulseOn = pulseCapable && now_ms % PULSE_INTERVAL < PULSE_DURATION
+    const alwaysAnimated =
+      forceDraw || useStash || isWindowTransitioning || chartReveal < 1 ||
+      drawHoverX !== null || scrubAmountRef.current > 0 ||
+      !!cfg.degenOptions || !!cfg.orderbookData || labelsFadingRef.current ||
+      (cfg.showMomentum && pauseProgress < 1 && (momentum !== 'flat' || arrows.up > 0 || arrows.down > 0))
+    const lastPoint = effectivePoints[effectivePoints.length - 1]
+    const stamp: FrameStamp = {
+      cfg, w, h, dpr, chartW, chartH,
+      leftEdge, span: rightEdge - leftEdge, minVal, maxVal, smoothValue,
+      points: effectivePoints, pointsLen: effectivePoints.length,
+      lastT: lastPoint ? lastPoint.time : 0, lastV: lastPoint ? lastPoint.value : 0,
+      visibleLen: visible.length, visibleFirstT: visible[0].time,
+      pulseOn, reveal: chartReveal, pause: pauseProgress, loadingAlpha, scrub: scrubAmountRef.current,
+    }
+    const needDraw = alwaysAnimated || frameChanged(stampRef.current, stamp)
 
-    // During morph (chart ↔ empty), overlay the gradient gap + text on
-    // top of the morphing chart line. skipLine=true avoids double-drawing
-    // the squiggly. The gap fades in smoothly as chartReveal drops.
-    const bgAlpha = 1 - chartReveal
-    if (bgAlpha > 0.01 && revealTarget === 0 && !cfg.loading) {
-      const bgEmptyAlpha = (1 - loadingAlpha) * bgAlpha
-      if (bgEmptyAlpha > 0.01) {
-        drawEmpty(ctx, w, h, pad, cfg.palette, bgEmptyAlpha, now_ms, true, cfg.emptyText)
+    // Draw canvas content (everything except badge)
+    if (needDraw) {
+      prepare()
+      // Labels fade by elapsed time, so a frame after skipped ones covers the time since the last drawn frame
+      const drawDt = dt + pendingDtRef.current
+      pendingDtRef.current = 0
+      labelsFadingRef.current = drawFrame(ctx, layout, cfg.palette, {
+        visible,
+        smoothValue,
+        now,
+        momentum,
+        arrowState: arrowStateRef.current,
+        showGrid: cfg.showGrid,
+        showMomentum: cfg.showMomentum,
+        showPulse: cfg.showPulse,
+        showFill: cfg.showFill,
+        referenceLine: cfg.referenceLine,
+        hoverX: drawHoverX,
+        hoverValue: drawHoverValue,
+        hoverTime: drawHoverTime,
+        scrubAmount: scrubAmountRef.current,
+        windowSecs,
+        formatValue: cfg.formatValue,
+        formatTime: cfg.formatTime,
+        gridState: gridStateRef.current,
+        timeAxisState: timeAxisStateRef.current,
+        dt: drawDt,
+        targetWindowSecs: cfg.windowSecs,
+        tooltipY: cfg.tooltipY,
+        tooltipOutline: cfg.tooltipOutline,
+        orderbookData: cfg.orderbookData,
+        orderbookState: cfg.orderbookData ? orderbookStateRef.current : undefined,
+        particleState: cfg.degenOptions ? particleStateRef.current : undefined,
+        particleOptions: cfg.degenOptions,
+        swingMagnitude,
+        shakeState: cfg.degenOptions ? shakeStateRef.current : undefined,
+        chartReveal,
+        pauseProgress,
+        now_ms,
+      })
+
+      // During morph (chart ↔ empty), overlay the gradient gap + text on
+      // top of the morphing chart line. skipLine=true avoids double-drawing
+      // the squiggly. The gap fades in smoothly as chartReveal drops.
+      const bgAlpha = 1 - chartReveal
+      if (bgAlpha > 0.01 && revealTarget === 0 && !cfg.loading) {
+        const bgEmptyAlpha = (1 - loadingAlpha) * bgAlpha
+        if (bgEmptyAlpha > 0.01) {
+          drawEmpty(ctx, w, h, pad, cfg.palette, bgEmptyAlpha, now_ms, true, cfg.emptyText)
+        }
       }
+      stampRef.current = stamp
+    } else {
+      pendingDtRef.current += dt
     }
 
     // Badge (DOM element, floats above container)
@@ -1896,7 +2019,8 @@ export function useLivelineEngine(
     if (valEl) {
       // When momentum colour is on, strip sign — colour already communicates direction
       const displayVal = cfg.valueMomentumColor ? Math.abs(smoothValue) : smoothValue
-      valEl.textContent = cfg.formatValue(displayVal)
+      const valText = cfg.formatValue(displayVal)
+      if (valEl.textContent !== valText) valEl.textContent = valText
       if (cfg.valueMomentumColor) {
         const mc = momentum === 'up' ? '#22c55e' : momentum === 'down' ? '#ef4444' : ''
         if (mc) valEl.style.color = mc
@@ -1904,14 +2028,50 @@ export function useLivelineEngine(
       }
     }
 
+    // Nothing to draw and nothing easing: wait until the slide will have moved the
+    // line by a visible amount (or the pulse starts) instead of running every frame.
+    // Only when the last two frames left every eased value unchanged and at rest.
+    const vec = [
+      displayValueRef.current, displayMinRef.current, displayMaxRef.current, displayWindowRef.current,
+      pauseProgress, loadingAlpha, chartReveal, scrubAmountRef.current,
+      badgeYRef.current ?? -1, badge ? badge.displayW : 0, badgeColorRef.current.green,
+      arrows.up, arrows.down,
+    ]
+    const prevVec = settledVecRef.current
+    settledVecRef.current = vec
+    const atRest = !needDraw && prevVec !== null && vec.every((v, i) => v === prevVec[i]) &&
+      (cfg.paused ? pauseProgress === 1 : timeDebtRef.current === 0)
+    if (atRest && stampRef.current) {
+      const frozen = !!cfg.paused
+      const pxPerSec = (chartW / (rightEdge - leftEdge)) * dpr
+      const driftMs = frozen ? Infinity : (REDRAW_EPS_PX / pxPerSec - Math.abs(leftEdge - stampRef.current.leftEdge)) * 1000
+      const pulseMs = pulseCapable ? PULSE_INTERVAL - (now_ms % PULSE_INTERVAL) : Infinity
+      const waitMs = Math.min(driftMs, pulseMs, frozen ? Infinity : MAX_SLEEP_MS)
+      if (waitMs === Infinity) stopLoop = true
+      else if (waitMs >= MIN_SLEEP_MS) idleMs = waitMs
+    }
+
     } // end else (line mode)
 
-    rafRef.current = requestAnimationFrame(draw)
-  }, [canvasRef])
+    if (stopLoop || idleMs >= MIN_SLEEP_MS) {
+      // A frame after an idle spell starts fresh (dt 16.67) instead of seeing a long gap
+      sleepStartRef.current = now_ms
+      lastFrameRef.current = 0
+    }
+    if (!stopLoop) schedule(idleMs)
+  }, [canvasRef, schedule])
+  drawRef.current = draw
 
   // Start/stop loop
   useEffect(() => {
-    rafRef.current = requestAnimationFrame(draw)
-    return () => cancelAnimationFrame(rafRef.current)
-  }, [draw])
+    schedule()
+    return () => {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = 0 }
+    }
+  }, [schedule])
+
+  // A new render may carry new props or data; if the loop is idle, let it look
+  useEffect(() => { wake() })
 }

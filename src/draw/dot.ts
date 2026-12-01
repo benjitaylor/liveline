@@ -3,8 +3,8 @@ import type { ArrowState } from './index'
 import { parseColorRgb } from '../theme'
 import { lerp } from '../math/lerp'
 
-const PULSE_INTERVAL = 1500
-const PULSE_DURATION = 900
+export const PULSE_INTERVAL = 1500
+export const PULSE_DURATION = 900
 
 function lerpColor(a: [number,number,number], b: [number,number,number], t: number): string {
   const r = Math.round(a[0] + (b[0] - a[0]) * t)
