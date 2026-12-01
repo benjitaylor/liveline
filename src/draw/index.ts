@@ -65,13 +65,16 @@ export interface DrawOptions {
 /**
  * Master draw function — calls each draw module in order.
  * Mutates arrowState in place.
+ * Returns true while grid or time-axis labels are still fading, i.e. while the
+ * next frame would not repeat this one even if nothing else moves.
  */
 export function drawFrame(
   ctx: CanvasRenderingContext2D,
   layout: ChartLayout,
   palette: LivelinePalette,
   opts: DrawOptions,
-): void {
+): boolean {
+  let labelsFading = false
   // 0. Chart shake — apply offset, decay amplitude
   const shake = opts.shakeState
   let shakeX = 0
@@ -112,7 +115,7 @@ export function drawFrame(
     if (gridAlpha > 0.01) {
       ctx.save()
       if (gridAlpha < 1) ctx.globalAlpha = gridAlpha
-      drawGrid(ctx, layout, palette, opts.formatValue, opts.gridState, opts.dt)
+      if (drawGrid(ctx, layout, palette, opts.formatValue, opts.gridState, opts.dt)) labelsFading = true
       ctx.restore()
     }
   }
@@ -135,7 +138,7 @@ export function drawFrame(
     if (timeAlpha > 0.01) {
       ctx.save()
       if (timeAlpha < 1) ctx.globalAlpha = timeAlpha
-      drawTimeAxis(ctx, layout, palette, opts.windowSecs, opts.targetWindowSecs, opts.formatTime, opts.timeAxisState, opts.dt)
+      if (drawTimeAxis(ctx, layout, palette, opts.windowSecs, opts.targetWindowSecs, opts.formatTime, opts.timeAxisState, opts.dt)) labelsFading = true
       ctx.restore()
     }
   }
@@ -228,6 +231,8 @@ export function drawFrame(
   if (shake && (shakeX !== 0 || shakeY !== 0)) {
     ctx.restore()
   }
+
+  return labelsFading
 }
 
 // ─── Multi-series draw orchestration ──────────────────────────────────────

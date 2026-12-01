@@ -1,12 +1,15 @@
 import type { LivelinePalette, ChartLayout } from '../types'
 import { niceTimeInterval } from '../math/intervals'
 import { lerp } from '../math/lerp'
+import { textWidth } from '../canvas/text'
 
 export interface TimeAxisState {
   labels: Map<number, { alpha: number; text: string }>
 }
 
 const FADE = 0.08
+// A label whose alpha moved by less than this (about one 8-bit level) is not worth a redraw
+const ALPHA_EPS = 0.004
 
 export function drawTimeAxis(
   ctx: CanvasRenderingContext2D,
@@ -17,7 +20,7 @@ export function drawTimeAxis(
   formatTime: (t: number) => string,
   state: TimeAxisState,
   dt: number,
-) {
+): boolean {
   const { h, pad, leftEdge, rightEdge, toX } = layout
   const chartLeft = pad.left
   const chartRight = layout.w - pad.right
@@ -32,8 +35,6 @@ export function drawTimeAxis(
     if (fromEdge <= 0) return 0
     return fromEdge / fadeZone
   }
-
-  ctx.font = palette.labelFont
 
   // Interval fully derived from target window — no dependency on the
   // interpolating display. Prevents a one-frame flicker when the transition
@@ -76,13 +77,16 @@ export function drawTimeAxis(
     }
   }
 
-  // Update alphas
+  // Update alphas. `animating` reports whether any label is still fading, so the
+  // caller can tell when the next frame would repeat this one.
+  let animating = false
   for (const [key, label] of state.labels) {
     const x = toX(key / 100)
     const isTarget = targets.has(key)
     const target = isTarget ? edgeAlpha(x) : 0
     let next = lerp(label.alpha, target, FADE, dt)
     if (Math.abs(next - target) < 0.02) next = target
+    if (Math.abs(next - label.alpha) > ALPHA_EPS) animating = true
     if (next < 0.01 && target === 0) {
       state.labels.delete(key)
     } else {
@@ -102,15 +106,14 @@ export function drawTimeAxis(
   ctx.lineTo(chartRight, lineY)
   ctx.stroke()
 
-  ctx.textAlign = 'center'
-
   // Collect, sort by X, resolve overlaps by keeping the more-visible label
   const labels: { x: number; alpha: number; text: string; w: number }[] = []
   for (const [key, label] of state.labels) {
     if (label.alpha < 0.02) continue
     const x = toX(key / 100)
     if (x < chartLeft - 20 || x > chartRight) continue
-    const w = ctx.measureText(label.text).width
+    // Empty labels (a formatTime that returns '') have no width and nothing to draw
+    const w = label.text ? textWidth(ctx, palette.labelFont, label.text) : 0
     labels.push({ x, alpha: label.alpha, text: label.text, w })
   }
   labels.sort((a, b) => a.x - b.x)
@@ -135,6 +138,12 @@ export function drawTimeAxis(
     drawn.push(label)
   }
 
+  // Font and alignment are only set when there is text to draw
+  if (drawn.some(l => l.text)) {
+    ctx.font = palette.labelFont
+    ctx.textAlign = 'center'
+  }
+
   for (const label of drawn) {
     ctx.save()
     ctx.globalAlpha = baseAlpha * label.alpha
@@ -146,9 +155,13 @@ export function drawTimeAxis(
     ctx.lineTo(label.x, lineY + tickLen)
     ctx.stroke()
 
-    ctx.fillStyle = palette.timeLabel
-    ctx.fillText(label.text, label.x, lineY + tickLen + 14)
+    if (label.text) {
+      ctx.fillStyle = palette.timeLabel
+      ctx.fillText(label.text, label.x, lineY + tickLen + 14)
+    }
 
     ctx.restore()
   }
+
+  return animating
 }
