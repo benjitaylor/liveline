@@ -19,20 +19,37 @@ export function timeAxisTicks(
 ): Set<number> {
   const targets = new Set<number>()
   let shift = local ? offset(start) : 0
-  // Keep the rolling local-midnight anchor for day and week labels.
-  const first = local && interval >= 86400
-    ? Math.floor((start + shift) / 86400) * 86400
-    : Math.ceil((start + shift) / interval) * interval
-  for (let i = 0; i < 30; i++) {
-    // Step in wall time and resolve the offset again at each candidate.
-    // A nonexistent spring-forward time cannot round-trip to the same offset.
-    const wall = first + i * interval
-    if (local) shift = offset(wall - shift)
-    const time = wall - shift
-    if (time > end) break
-    if ((time >= start || interval >= 86400) && (!local || offset(time) === shift)) {
-      targets.add(Math.round(time * 100))
+  const daily = local && interval >= 86400
+  // Retain the rolling midnight anchor for multi-day intervals.
+  const anchor = daily ? Math.floor((start + shift) / 86400) * 86400 : 0
+  const align = (t: number) => anchor + Math.ceil((t + shift - anchor) / interval) * interval - shift
+  let time = daily ? anchor - shift : align(start)
+  if (daily) {
+    shift = offset(time)
+    time = anchor - shift
+  }
+  let previous = daily ? time : start
+  for (let i = 0; i < 32 && targets.size < 30; i++) {
+    // Advance in elapsed seconds so both occurrences of a repeated hour
+    // get ticks. Only realign if the new offset moves the grid itself.
+    const nextShift = local ? offset(time) : 0
+    if ((nextShift - shift) % interval !== 0) {
+      let low = Math.floor(previous)
+      let high = Math.ceil(time)
+      // Find the first second on the new clock. Starting there handles
+      // gaps and non-hour transitions without skipping a valid boundary.
+      while (Number.isSafeInteger(high) && Number.isSafeInteger(low) && high - low > 1) {
+        const mid = low + Math.floor((high - low) / 2)
+        if (offset(mid) === nextShift) high = mid
+        else low = mid
+      }
+      shift = nextShift
+      time = align(high)
     }
+    if (time > end) break
+    targets.add(Math.round(time * 100))
+    previous = time
+    time += interval
   }
   return targets
 }

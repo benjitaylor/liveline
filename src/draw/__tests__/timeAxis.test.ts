@@ -21,3 +21,10 @@ describe('time axis alignment', () => {
     expect([...ticks]).toEqual([start * 100, (start + hours * 3600) * 100])
   })
 })
+
+it('keeps every ten-minute tick during the repeated hour', () => {
+  const start = Date.UTC(2026, 10, 1, 5, 0) / 1000
+  const ticks = timeAxisTicks(start, start + 7200, 600, true,
+    t => (t < start + 3600 ? -4 : -5) * 3600)
+  expect([...ticks]).toEqual(Array.from({ length: 13 }, (_, i) => (start + 600 * i) * 100))
+})
