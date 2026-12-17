@@ -20,6 +20,7 @@ function pickInterval(
   let best = Infinity
   for (const divs of divisorSets) {
     let span = Math.pow(10, Math.ceil(Math.log10(valRange)))
+    if (!Number.isFinite(span)) continue
     let i = 0
     while (span / divs[i % 3] * pxPerUnit >= minGap) {
       span /= divs[i % 3]
@@ -55,8 +56,9 @@ export function drawGrid(
 ) {
   const { w, h, pad, valRange, minVal, maxVal, toY } = layout
   const chartH = h - pad.top - pad.bottom
-  if (chartH <= 0 || valRange <= 0) return
+  if (chartH <= 0 || valRange <= 0 || !Number.isFinite(valRange)) return
   const pxPerUnit = chartH / valRange
+  if (!Number.isFinite(pxPerUnit)) return
 
   // Coarse interval: always-visible anchor labels
   const coarse = pickInterval(valRange, pxPerUnit, 36, state.interval)
@@ -80,14 +82,19 @@ export function drawGrid(
 
   // --- Phase 1: compute target alpha for every current grid label ---
   const targets = new Map<number, number>()
-  const first = Math.ceil(minVal / fine) * fine
-  for (let val = first; val <= maxVal; val += fine) {
+  // Derive each key from its tick index. Accumulated additions drift,
+  // and rounding to thousandths merges distinct ticks at small scales.
+  const first = Math.ceil(minVal / fine)
+  const count = Math.ceil(chartH / finePx) + 1
+  if (!Number.isFinite(count)) return
+  for (let i = 0; i < count; i++) {
+    const val = (first + i) * fine
+    if (!Number.isFinite(val) || val > maxVal) break
     const y = toY(val)
     if (y < pad.top - 2 || y > h - pad.bottom + 2) continue
     const isCoarse = divisible(val, coarse)
     const target = (isCoarse ? 1 : fineTarget) * edgeAlpha(y)
-    const key = Math.round(val * 1000)
-    targets.set(key, target)
+    targets.set(val, target)
   }
 
   // --- Phase 2: update all tracked label alphas ---
@@ -117,10 +124,9 @@ export function drawGrid(
   ctx.font = palette.labelFont
   ctx.textAlign = 'left'
 
-  for (const [key, alpha] of state.labels) {
+  for (const [val, alpha] of state.labels) {
     if (alpha < 0.02) continue
 
-    const val = key / 1000
     const y = toY(val)
     if (y < pad.top - 10 || y > h - pad.bottom + 10) continue
 
