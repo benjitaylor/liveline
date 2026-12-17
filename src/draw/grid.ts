@@ -84,11 +84,16 @@ export function drawGrid(
   const targets = new Map<number, number>()
   // Derive each key from its tick index. Accumulated additions drift,
   // and rounding to thousandths merges distinct ticks at small scales.
+  // The divisor cycles yield at most three significant digits (e.g. 1.25).
+  // Use decimal units so shared ticks keep a single key as spacing changes.
+  const scale = 10 ** Math.max(0, 2 - Math.floor(Math.log10(fine)))
+  const units = Math.round(fine * scale)
   const first = Math.ceil(minVal / fine)
   const count = Math.ceil(chartH / finePx) + 1
   if (!Number.isFinite(count)) return
   for (let i = 0; i < count; i++) {
-    const val = (first + i) * fine
+    const tick = (first + i) * units
+    const val = Number.isSafeInteger(tick) ? tick / scale : (first + i) * fine
     if (!Number.isFinite(val) || val > maxVal) break
     const y = toY(val)
     if (y < pad.top - 2 || y > h - pad.bottom + 2) continue

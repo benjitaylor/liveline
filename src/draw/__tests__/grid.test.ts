@@ -48,3 +48,13 @@ it('skips a non-finite scale without hanging or corrupting prior labels', () => 
   expect(render(0, Number.MIN_VALUE, state)).toEqual([])
   expect(state.labels).toEqual(new Map([[1, 1]]))
 })
+
+it('retains one animation key for the same anchor across interval changes', () => {
+  const state: GridState = { interval: 0, labels: new Map() }
+  render(0.4, 0.7, state)
+  const initial = state.labels.get(0.6)!
+  expect(initial).toBeGreaterThan(0)
+  render(0, 0.8, state)
+  expect([...state.labels.keys()].filter(t => Math.abs(t - 0.6) < 1e-12)).toEqual([0.6])
+  expect(state.labels.get(0.6)).toBeGreaterThan(initial)
+})
