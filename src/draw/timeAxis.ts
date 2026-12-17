@@ -8,6 +8,35 @@ export interface TimeAxisState {
 
 const FADE = 0.08
 
+function localOffset(time: number) {
+  return -new Date(time * 1000).getTimezoneOffset() * 60
+}
+
+/** Generate centisecond label keys on the selected clock's boundaries. */
+export function timeAxisTicks(
+  start: number, end: number, interval: number, local: boolean,
+  offset = localOffset,
+): Set<number> {
+  const targets = new Set<number>()
+  let shift = local ? offset(start) : 0
+  // Keep the rolling local-midnight anchor for day and week labels.
+  const first = local && interval >= 86400
+    ? Math.floor((start + shift) / 86400) * 86400
+    : Math.ceil((start + shift) / interval) * interval
+  for (let i = 0; i < 30; i++) {
+    // Step in wall time and resolve the offset again at each candidate.
+    // A nonexistent spring-forward time cannot round-trip to the same offset.
+    const wall = first + i * interval
+    if (local) shift = offset(wall - shift)
+    const time = wall - shift
+    if (time > end) break
+    if ((time >= start || interval >= 86400) && (!local || offset(time) === shift)) {
+      targets.add(Math.round(time * 100))
+    }
+  }
+  return targets
+}
+
 export function drawTimeAxis(
   ctx: CanvasRenderingContext2D,
   layout: ChartLayout,
@@ -17,6 +46,7 @@ export function drawTimeAxis(
   formatTime: (t: number) => string,
   state: TimeAxisState,
   dt: number,
+  alignment?: 'local' | 'utc',
 ) {
   const { h, pad, leftEdge, rightEdge, toX } = layout
   const chartLeft = pad.left
@@ -47,20 +77,8 @@ export function drawTimeAxis(
   // Generate labels: current view + 1 interval buffer.
   // Cap at 30 labels as a safety valve — during wide→narrow transitions the
   // target interval can be tiny relative to the current display span.
-  // For day+ intervals, align to local midnight instead of UTC epoch.
-  const useLocalDays = interval >= 86400
-  let firstTime: number
-  if (useLocalDays) {
-    const d = new Date((leftEdge - interval) * 1000)
-    d.setHours(0, 0, 0, 0)
-    firstTime = d.getTime() / 1000
-  } else {
-    firstTime = Math.ceil((leftEdge - interval) / interval) * interval
-  }
-  const targets = new Set<number>()
-  for (let t = firstTime; t <= rightEdge + interval && targets.size < 30; t += interval) {
-    targets.add(Math.round(t * 100))
-  }
+  const local = alignment === 'local' || (alignment == null && interval >= 86400)
+  const targets = timeAxisTicks(leftEdge - interval, rightEdge + interval, interval, local)
 
   // Create or update labels. Text is updated in-place — no crossfade needed
   // because format changes coincide with scroll transitions where the eye

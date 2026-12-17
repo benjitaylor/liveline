@@ -44,6 +44,7 @@ export interface DrawOptions {
   scrubAmount: number // 0 = not scrubbing, 1 = fully scrubbing (lerped)
   windowSecs: number
   formatValue: (v: number) => string
+  timeAxisAlignment?: 'local' | 'utc'
   formatTime: (t: number) => string
   gridState: GridState
   timeAxisState: TimeAxisState
@@ -135,7 +136,7 @@ export function drawFrame(
     if (timeAlpha > 0.01) {
       ctx.save()
       if (timeAlpha < 1) ctx.globalAlpha = timeAlpha
-      drawTimeAxis(ctx, layout, palette, opts.windowSecs, opts.targetWindowSecs, opts.formatTime, opts.timeAxisState, opts.dt)
+      drawTimeAxis(ctx, layout, palette, opts.windowSecs, opts.targetWindowSecs, opts.formatTime, opts.timeAxisState, opts.dt, opts.timeAxisAlignment)
       ctx.restore()
     }
   }
@@ -252,6 +253,7 @@ export interface MultiSeriesDrawOptions {
   scrubAmount: number
   windowSecs: number
   formatValue: (v: number) => string
+  timeAxisAlignment?: 'local' | 'utc'
   formatTime: (t: number) => string
   gridState: GridState
   timeAxisState: TimeAxisState
@@ -334,7 +336,7 @@ export function drawMultiFrame(
     if (timeAlpha > 0.01) {
       ctx.save()
       if (timeAlpha < 1) ctx.globalAlpha = timeAlpha
-      drawTimeAxis(ctx, layout, palette, opts.windowSecs, opts.targetWindowSecs, opts.formatTime, opts.timeAxisState, opts.dt)
+      drawTimeAxis(ctx, layout, palette, opts.windowSecs, opts.targetWindowSecs, opts.formatTime, opts.timeAxisState, opts.dt, opts.timeAxisAlignment)
       ctx.restore()
     }
   }
@@ -438,6 +440,7 @@ export interface CandleDrawOptions {
   hoverTime: number | null
   hoveredCandle: CandlePoint | null
   formatValue: (v: number) => string
+  timeAxisAlignment?: 'local' | 'utc'
   formatTime: (t: number) => string
   gridState: GridState
   timeAxisState: TimeAxisState
@@ -619,7 +622,7 @@ export function drawCandleFrame(
   if (timeAlpha > 0.01) {
     ctx.save()
     if (timeAlpha < 1) ctx.globalAlpha = timeAlpha
-    drawTimeAxis(ctx, layout, palette, opts.targetWindowSecs, opts.targetWindowSecs, opts.formatTime, opts.timeAxisState, opts.dt)
+    drawTimeAxis(ctx, layout, palette, opts.targetWindowSecs, opts.targetWindowSecs, opts.formatTime, opts.timeAxisState, opts.dt, opts.timeAxisAlignment)
     ctx.restore()
   }
 
