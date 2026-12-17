@@ -101,6 +101,7 @@ export interface LivelineProps {
   // Optional
   referenceLine?: ReferenceLine
   formatValue?: (v: number) => string
+  timeAxisAlignment?: 'local' | 'utc'
   formatTime?: (t: number) => string
   lerpSpeed?: number
   padding?: Padding

@@ -27,6 +27,7 @@ interface EngineConfig {
   showFill: boolean
   referenceLine?: ReferenceLine
   formatValue: (v: number) => string
+  timeAxisAlignment?: 'local' | 'utc'
   formatTime: (t: number) => string
   padding: Required<Padding>
   onHover?: (point: HoverPoint | null) => void
@@ -1401,6 +1402,7 @@ export function useLivelineEngine(
         hoveredCandle: drawHoverCandle,
         formatValue: cfg.formatValue,
         formatTime: cfg.formatTime,
+        timeAxisAlignment: cfg.timeAxisAlignment,
         gridState: gridStateRef.current,
         timeAxisState: timeAxisStateRef.current,
         dt: pausedDt,
@@ -1688,6 +1690,7 @@ export function useLivelineEngine(
       windowSecs,
       formatValue: cfg.formatValue,
       formatTime: cfg.formatTime,
+      timeAxisAlignment: cfg.timeAxisAlignment,
       gridState: gridStateRef.current,
       timeAxisState: timeAxisStateRef.current,
       dt,
@@ -1847,6 +1850,7 @@ export function useLivelineEngine(
       windowSecs,
       formatValue: cfg.formatValue,
       formatTime: cfg.formatTime,
+      timeAxisAlignment: cfg.timeAxisAlignment,
       gridState: gridStateRef.current,
       timeAxisState: timeAxisStateRef.current,
       dt,

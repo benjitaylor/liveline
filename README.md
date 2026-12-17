@@ -132,6 +132,7 @@ When `loading` flips to `false` with data present, the loading line morphs into 
 |------|------|---------|-------------|
 | `referenceLine` | `ReferenceLine` | — | Horizontal reference line `{ value, label? }` |
 | `formatValue` | `(v: number) => string` | `v.toFixed(2)` | Value label formatter |
+| `timeAxisAlignment` | `'local'` or `'utc'` | UTC below one day, local for days | Align ticks to clock boundaries. Match this to your time formatter. |
 | `formatTime` | `(t: number) => string` | `HH:MM:SS` | Time axis formatter |
 | `lerpSpeed` | `number` | `0.08` | Interpolation speed (0–1) |
 | `padding` | `Padding` | `{ top: 12, right: auto, bottom: 28, left: 12 }` | Chart padding override (`right` is 80/54/12 based on badge/grid) |

@@ -8,6 +8,52 @@ export interface TimeAxisState {
 
 const FADE = 0.08
 
+function localOffset(time: number) {
+  return -new Date(time * 1000).getTimezoneOffset() * 60
+}
+
+/** Generate centisecond label keys on the selected clock's boundaries. */
+export function timeAxisTicks(
+  start: number, end: number, interval: number, local: boolean,
+  offset = localOffset,
+): Set<number> {
+  const targets = new Set<number>()
+  let shift = local ? offset(start) : 0
+  const daily = local && interval >= 86400
+  // Retain the rolling midnight anchor for multi-day intervals.
+  const anchor = daily ? Math.floor((start + shift) / 86400) * 86400 : 0
+  const align = (t: number) => anchor + Math.ceil((t + shift - anchor) / interval) * interval - shift
+  let time = daily ? anchor - shift : align(start)
+  if (daily) {
+    shift = offset(time)
+    time = anchor - shift
+  }
+  let previous = daily ? time : start
+  for (let i = 0; i < 32 && targets.size < 30; i++) {
+    // Advance in elapsed seconds so both occurrences of a repeated hour
+    // get ticks. Only realign if the new offset moves the grid itself.
+    const nextShift = local ? offset(time) : 0
+    if ((nextShift - shift) % interval !== 0) {
+      let low = Math.floor(previous)
+      let high = Math.ceil(time)
+      // Find the first second on the new clock. Starting there handles
+      // gaps and non-hour transitions without skipping a valid boundary.
+      while (Number.isSafeInteger(high) && Number.isSafeInteger(low) && high - low > 1) {
+        const mid = low + Math.floor((high - low) / 2)
+        if (offset(mid) === nextShift) high = mid
+        else low = mid
+      }
+      shift = nextShift
+      time = align(high)
+    }
+    if (time > end) break
+    targets.add(Math.round(time * 100))
+    previous = time
+    time += interval
+  }
+  return targets
+}
+
 export function drawTimeAxis(
   ctx: CanvasRenderingContext2D,
   layout: ChartLayout,
@@ -17,6 +63,7 @@ export function drawTimeAxis(
   formatTime: (t: number) => string,
   state: TimeAxisState,
   dt: number,
+  alignment?: 'local' | 'utc',
 ) {
   const { h, pad, leftEdge, rightEdge, toX } = layout
   const chartLeft = pad.left
@@ -47,20 +94,8 @@ export function drawTimeAxis(
   // Generate labels: current view + 1 interval buffer.
   // Cap at 30 labels as a safety valve — during wide→narrow transitions the
   // target interval can be tiny relative to the current display span.
-  // For day+ intervals, align to local midnight instead of UTC epoch.
-  const useLocalDays = interval >= 86400
-  let firstTime: number
-  if (useLocalDays) {
-    const d = new Date((leftEdge - interval) * 1000)
-    d.setHours(0, 0, 0, 0)
-    firstTime = d.getTime() / 1000
-  } else {
-    firstTime = Math.ceil((leftEdge - interval) / interval) * interval
-  }
-  const targets = new Set<number>()
-  for (let t = firstTime; t <= rightEdge + interval && targets.size < 30; t += interval) {
-    targets.add(Math.round(t * 100))
-  }
+  const local = alignment === 'local' || (alignment == null && interval >= 86400)
+  const targets = timeAxisTicks(leftEdge - interval, rightEdge + interval, interval, local)
 
   // Create or update labels. Text is updated in-place — no crossfade needed
   // because format changes coincide with scroll transitions where the eye
